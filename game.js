@@ -40,6 +40,12 @@ const TIERS = [
   { prod: 1.9, cap: 58, r: 27 }, // T2
   { prod: 3.2, cap: 95, r: 34 }, // T3
 ];
+const DIFFICULTY = {
+  easy:   { label:'Fácil',   aiTick:1.10, expandThresh:0.75, expandForce:0.55, tierW:35, distW:0.20, antiPlayerW:10, upgradeChance:0.20 },
+  normal: { label:'Normal',  aiTick:0.70, expandThresh:0.60, expandForce:0.60, tierW:45, distW:0.15, antiPlayerW:25, upgradeChance:0.35 },
+  hard:   { label:'Difícil', aiTick:0.45, expandThresh:0.55, expandForce:0.65, tierW:55, distW:0.12, antiPlayerW:40, upgradeChance:0.50 },
+};
+let difficulty = 'normal';
 function applyTier(n){ const t = TIERS[Math.min(n.tier, TIERS.length - 1)]; n.prod = t.prod; n.cap = t.cap; n.radius = t.r; }
 function upgradeCost(n){ return Math.round(20 * (n.tier + 1)); } // T1->20, T2->40
 
@@ -135,6 +141,7 @@ function upgradeNode(n){
 // ===== IA (defende, expande, dá upgrade — heurística, não trapaça) =====
 function dist(a, b){ return Math.hypot(a.x - b.x, a.y - b.y); }
 function aiThink(){
+  const D = DIFFICULTY[difficulty];
   const mine = nodes.filter(n => n.owner === 'enemy');
   if (mine.length === 0) return;
 
@@ -156,21 +163,31 @@ function aiThink(){
   }
 
   // 2) ATAQUE/EXPANSÃO: base com excedente mira o alvo mais valioso e barato
-  const attackers = mine.filter(n => n.troops > n.cap * 0.6).sort((a, b) => b.troops - a.troops);
+  // committed rastreia tropas inimigas já reservadas para cada alvo neste tick (fix superinvestida)
+  const committed = {};
+  for (const f of fleets) if (f.owner === 'enemy') committed[f.target] = (committed[f.target]||0) + f.count;
+
+  const attackers = mine.filter(n => n.troops > n.cap * D.expandThresh).sort((a, b) => b.troops - a.troops);
   for (const a of attackers){
     let best = null, bestScore = -Infinity;
+    const force = Math.floor(a.troops * D.expandForce);
     for (const t of nodes){
       if (t.owner === 'enemy') continue;
-      const force = Math.floor(a.troops * 0.6);
-      if (force <= t.troops + 1) continue; // só ataca o que consegue tomar
-      const score = t.tier * 45 - t.troops - dist(a, t) * 0.15 + (t.owner === 'you' ? 25 : 0);
+      const needed = t.troops - (committed[t.id]||0);
+      if (force <= needed + 1) continue; // só ataca o que consegue tomar (considerando já comprometido)
+      const score = t.tier * D.tierW - t.troops - dist(a, t) * D.distW + (t.owner === 'you' ? D.antiPlayerW : 0);
       if (score > bestScore){ bestScore = score; best = t; }
     }
-    if (best){ const c = Math.floor(a.troops * 0.6); a.troops -= c; spawnFleet(a, best, 'enemy', c); }
+    if (best){
+      const c = force;
+      a.troops -= c;
+      spawnFleet(a, best, 'enemy', c);
+      committed[best.id] = (committed[best.id]||0) + c; // reserva para os próximos atacantes deste tick
+    }
   }
 
   // 3) ECONOMIA: às vezes faz upgrade de uma base segura da retaguarda
-  if (Math.random() < 0.35){
+  if (Math.random() < D.upgradeChance){
     const safe = mine.filter(n => n.troops >= upgradeCost(n) && !(incoming[n.id] > 0)).sort((a, b) => a.tier - b.tier)[0];
     if (safe) upgradeNode(safe);
   }
@@ -193,7 +210,7 @@ function update(dt){
   }
   fleets = fleets.filter(f => !f.dead);
   for (const f of fleets){ const tn = nodes[f.target]; if (tn.owner !== f.owner) tn.underAttack = true; }
-  if (!gameOver){ aiTimer -= dt; if (aiTimer <= 0){ aiTimer = CFG.aiTick; aiThink(); } }
+  if (!gameOver){ aiTimer -= dt; if (aiTimer <= 0){ aiTimer = DIFFICULTY[difficulty].aiTick; aiThink(); } }
   checkWin();
 }
 function checkWin(){
@@ -262,6 +279,8 @@ function drawHUD(){
   ctx.fillText(en.length + ' bases · ' + et + ' tropas  IA', W - 16, 14);
   ctx.textAlign = 'center'; ctx.fillStyle = COL.text; ctx.font = '14px system-ui,Arial';
   ctx.fillText('Força de envio: ' + Math.round(sendRatio * 100) + '%' + (paused ? '   — PAUSA' : ''), W / 2, 16);
+  ctx.fillStyle = 'rgba(234,242,255,0.7)'; ctx.font = '13px system-ui,Arial';
+  ctx.fillText('Dificuldade: ' + DIFFICULTY[difficulty].label + '  [G]', W / 2, 36);
   ctx.fillStyle = 'rgba(234,242,255,0.55)'; ctx.font = '12px system-ui,Arial';
   ctx.fillText('arraste de uma base sua → enviar   |   caixa de seleção + clique no alvo = multi-envio   |   [1-4] força   [U] upgrade   [Espaço] pausa   [R] reiniciar', W / 2, H - 22);
   ctx.restore();
@@ -334,6 +353,10 @@ window.addEventListener('keydown', e => {
   else if (e.key === '4') sendRatio = 1.0;
   else if (e.key.toLowerCase() === 'u'){ for (const id of selection) upgradeNode(nodes[id]); }
   else if (e.key.toLowerCase() === 'r') newMatch();
+  else if (e.key.toLowerCase() === 'g'){
+    const levels = ['easy', 'normal', 'hard'];
+    difficulty = levels[(levels.indexOf(difficulty) + 1) % levels.length];
+  }
   else if (e.key === ' '){ paused = !paused; e.preventDefault(); }
 });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
