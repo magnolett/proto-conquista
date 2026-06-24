@@ -49,6 +49,85 @@ let difficulty = 'normal';
 function applyTier(n){ const t = TIERS[Math.min(n.tier, TIERS.length - 1)]; n.prod = t.prod; n.cap = t.cap; n.radius = t.r; }
 function upgradeCost(n){ return Math.round(20 * (n.tier + 1)); } // T1->20, T2->40
 
+// ===== PRNG determinístico (mulberry32) =====
+function mulberry32(seed){
+  let a = seed >>> 0;
+  return function(){
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let rng = mulberry32(0);
+let currentSeed = 0;
+
+// ===== Dials de playtest (registro aditivo sobre CFG e TIERS) =====
+const DIALS = [
+  {
+    name: 'fleetSpeed',
+    step: 5,
+    get(){ return CFG.fleetSpeed; },
+    set(v){ CFG.fleetSpeed = Math.max(10, v); },
+  },
+  {
+    name: 'T1 prod',
+    step: 0.1,
+    get(){ return TIERS[0].prod; },
+    set(v){ TIERS[0].prod = Math.max(0.1, parseFloat(v.toFixed(2))); },
+  },
+  {
+    name: 'T1 cap',
+    step: 2,
+    get(){ return TIERS[0].cap; },
+    set(v){ TIERS[0].cap = Math.max(1, Math.round(v)); },
+  },
+  {
+    name: 'T2 prod',
+    step: 0.1,
+    get(){ return TIERS[1].prod; },
+    set(v){ TIERS[1].prod = Math.max(0.1, parseFloat(v.toFixed(2))); },
+  },
+  {
+    name: 'T2 cap',
+    step: 2,
+    get(){ return TIERS[1].cap; },
+    set(v){ TIERS[1].cap = Math.max(1, Math.round(v)); },
+  },
+  {
+    name: 'T3 prod',
+    step: 0.1,
+    get(){ return TIERS[2].prod; },
+    set(v){ TIERS[2].prod = Math.max(0.1, parseFloat(v.toFixed(2))); },
+  },
+  {
+    name: 'T3 cap',
+    step: 2,
+    get(){ return TIERS[2].cap; },
+    set(v){ TIERS[2].cap = Math.max(1, Math.round(v)); },
+  },
+];
+let dialIndex = 0;
+
+// ===== Overlay de debug =====
+let debugVisible = false;
+
+// ===== FPS (média móvel) =====
+const FPS_WINDOW = 60;
+const fpsBuffer = new Float32Array(FPS_WINDOW);
+let fpsPos = 0, fpsFilled = false;
+function recordFrame(dt){
+  fpsBuffer[fpsPos] = dt > 0 ? 1 / dt : 0;
+  fpsPos = (fpsPos + 1) % FPS_WINDOW;
+  if (fpsPos === 0) fpsFilled = true;
+}
+function avgFPS(){
+  const len = fpsFilled ? FPS_WINDOW : fpsPos;
+  if (len === 0) return 0;
+  let sum = 0; for (let i = 0; i < len; i++) sum += fpsBuffer[i];
+  return sum / len;
+}
+
 // ===== Estado =====
 let nodes = [], fleets = [];
 let selection = new Set();
@@ -65,7 +144,10 @@ function mkNode(x, y, owner, tier, troops){
   return n;
 }
 
-function newMatch(){
+function newMatch(seed){
+  currentSeed = (seed !== undefined ? (seed >>> 0) : (Date.now() >>> 0));
+  rng = mulberry32(currentSeed);
+
   nodes = []; fleets = []; selection.clear();
   gameOver = false; winner = null; sendRatio = CFG.sendDefault;
   aiTimer = 0; time = 0; dragSource = null; box = null; boxStart = null;
@@ -79,8 +161,8 @@ function newMatch(){
     Math.hypot((W - x) - x, (H - y) - y) > minDist * 0.7;
 
   // Base do jogador (canto inferior-esquerdo) e seu espelho = base da IA
-  const bx = 120 + Math.random() * 120;
-  const by = H - 140 - Math.random() * 110;
+  const bx = 120 + rng() * 120;
+  const by = H - 140 - rng() * 110;
   nodes.push(mkNode(bx, by, 'you', 0, 22)); placed.push({ x: bx, y: by });
   const mb = mirror(bx, by);
   nodes.push(mkNode(mb.x, mb.y, 'enemy', 0, 22)); placed.push(mb);
@@ -92,13 +174,13 @@ function newMatch(){
   let made = 0, tries = 0;
   while (made < 4 && tries < 500){
     tries++;
-    const x = 140 + Math.random() * (W - 280);
-    const y = 120 + Math.random() * (H - 240);
+    const x = 140 + rng() * (W - 280);
+    const y = 120 + rng() * (H - 240);
     if (((x - cx) + (y - cy)) > -40) continue; // manter no lado do jogador p/ espelhar
     if (!farEnough(x, y)) continue;
     const m = mirror(x, y);
     if (!placed.every(p => Math.hypot(p.x - m.x, p.y - m.y) > minDist)) continue;
-    const tier = Math.random() < 0.25 ? 2 : (Math.random() < 0.5 ? 1 : 0);
+    const tier = rng() < 0.25 ? 2 : (rng() < 0.5 ? 1 : 0);
     const def = tier === 2 ? 36 : tier === 1 ? 20 : 9;
     nodes.push(mkNode(x, y, 'neutral', tier, def)); placed.push({ x, y });
     nodes.push(mkNode(m.x, m.y, 'neutral', tier, def)); placed.push(m);
@@ -173,7 +255,9 @@ function aiThink(){
     const force = Math.floor(a.troops * D.expandForce);
     for (const t of nodes){
       if (t.owner === 'enemy') continue;
-      const needed = t.troops - (committed[t.id]||0);
+      const already = committed[t.id] || 0;
+      if (already > t.troops) continue; // já será capturado pelo que está a caminho — não empilhar
+      const needed = t.troops - already;
       if (force <= needed + 1) continue; // só ataca o que consegue tomar (considerando já comprometido)
       const score = t.tier * D.tierW - t.troops - dist(a, t) * D.distW + (t.owner === 'you' ? D.antiPlayerW : 0);
       if (score > bestScore){ bestScore = score; best = t; }
@@ -281,8 +365,15 @@ function drawHUD(){
   ctx.fillText('Força de envio: ' + Math.round(sendRatio * 100) + '%' + (paused ? '   — PAUSA' : ''), W / 2, 16);
   ctx.fillStyle = 'rgba(234,242,255,0.7)'; ctx.font = '13px system-ui,Arial';
   ctx.fillText('Dificuldade: ' + DIFFICULTY[difficulty].label + '  [G]', W / 2, 36);
-  ctx.fillStyle = 'rgba(234,242,255,0.55)'; ctx.font = '12px system-ui,Arial';
-  ctx.fillText('arraste de uma base sua → enviar   |   caixa de seleção + clique no alvo = multi-envio   |   [1-4] força   [U] upgrade   [Espaço] pausa   [R] reiniciar', W / 2, H - 22);
+  // Seed no canto superior direito (segunda linha)
+  ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(234,242,255,0.45)'; ctx.font = '11px system-ui,Arial';
+  ctx.fillText('seed ' + currentSeed, W - 16, 36);
+  ctx.fillStyle = 'rgba(234,242,255,0.55)'; ctx.font = '12px system-ui,Arial'; ctx.textAlign = 'center';
+  ctx.fillText(
+    'arraste de uma base sua → enviar   |   caixa de seleção + clique no alvo = multi-envio   |   ' +
+    '[1-4] força   [U] upgrade   [G] dificuldade   [Espaço] pausa   [R] reiniciar   [Shift+R] mesma seed   [O] debug   [Tab/-/=] dial',
+    W / 2, H - 22
+  );
   ctx.restore();
 }
 function drawBanner(){
@@ -294,6 +385,93 @@ function drawBanner(){
   ctx.fillText('pressione R para uma nova partida', W / 2, H / 2 + 30);
   ctx.restore();
 }
+
+// ===== Overlay de debug =====
+function drawDebugOverlay(){
+  if (!debugVisible) return;
+
+  // Coleta dados
+  const fps = avgFPS();
+  const youNodes = nodes.filter(n => n.owner === 'you');
+  const enNodes  = nodes.filter(n => n.owner === 'enemy');
+  const youTroops = Math.round(youNodes.reduce((s, n) => s + n.troops, 0));
+  const enTroops  = Math.round(enNodes.reduce((s, n) => s + n.troops, 0));
+  // Renda = soma de prod das bases abaixo do cap
+  const youIncome = youNodes.filter(n => n.troops < n.cap).reduce((s, n) => s + n.prod, 0);
+  const enIncome  = enNodes.filter(n => n.troops < n.cap).reduce((s, n) => s + n.prod, 0);
+  const youFleets = fleets.filter(f => f.owner === 'you').length;
+  const enFleets  = fleets.filter(f => f.owner === 'enemy').length;
+  const diff = (typeof difficulty !== 'undefined') ? difficulty : '—'; // eslint-disable-line no-undef
+
+  const lines = [
+    'DEBUG OVERLAY',
+    'FPS: ' + fps.toFixed(1),
+    '',
+    '--- VOCÊ ---',
+    'bases: ' + youNodes.length,
+    'tropas: ' + youTroops,
+    'renda/s: ' + youIncome.toFixed(2),
+    'frotas: ' + youFleets,
+    '',
+    '--- IA ---',
+    'bases: ' + enNodes.length,
+    'tropas: ' + enTroops,
+    'renda/s: ' + enIncome.toFixed(2),
+    'frotas: ' + enFleets,
+    '',
+    'dific: ' + diff,
+    'seed: ' + currentSeed,
+    '',
+    '--- DIALS ---',
+  ];
+
+  for (let i = 0; i < DIALS.length; i++){
+    const d = DIALS[i];
+    const val = d.get();
+    const selected = (i === dialIndex);
+    const marker = selected ? '> ' : '  ';
+    lines.push(marker + d.name + ': ' + (Number.isInteger(val) ? val : val.toFixed(2)));
+  }
+
+  const pad = 10;
+  const lineH = 17;
+  const panelW = 210;
+  const panelH = lines.length * lineH + pad * 2;
+  const px = 12;
+  const py = 40; // abaixo do HUD principal
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(5,10,22,0.82)';
+  ctx.strokeStyle = 'rgba(120,160,255,0.35)';
+  ctx.lineWidth = 1;
+  ctx.fillRect(px, py, panelW, panelH);
+  ctx.strokeRect(px, py, panelW, panelH);
+
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+
+  for (let i = 0; i < lines.length; i++){
+    const txt = lines[i];
+    const y = py + pad + i * lineH;
+
+    // título
+    if (txt === 'DEBUG OVERLAY'){
+      ctx.font = 'bold 12px system-ui,Arial'; ctx.fillStyle = COL.you;
+    // secções
+    } else if (txt.startsWith('---')){
+      ctx.font = 'bold 11px system-ui,Arial'; ctx.fillStyle = 'rgba(234,242,255,0.8)';
+    // dial selecionado
+    } else if (txt.startsWith('>')){
+      ctx.font = 'bold 11px system-ui,Arial'; ctx.fillStyle = COL.you;
+    } else {
+      ctx.font = '11px system-ui,Arial'; ctx.fillStyle = 'rgba(234,242,255,0.7)';
+    }
+
+    ctx.fillText(txt, px + pad, y);
+  }
+  ctx.restore();
+}
+
 function render(){
   ctx.fillStyle = COL.bg; ctx.fillRect(0, 0, W, H);
   drawGrid();
@@ -305,6 +483,7 @@ function render(){
     ctx.fillRect(box.x, box.y, box.w, box.h); ctx.strokeRect(box.x, box.y, box.w, box.h); ctx.restore();
   }
   drawHUD();
+  drawDebugOverlay();
   if (gameOver) drawBanner();
 }
 
@@ -352,12 +531,26 @@ window.addEventListener('keydown', e => {
   else if (e.key === '3') sendRatio = 0.75;
   else if (e.key === '4') sendRatio = 1.0;
   else if (e.key.toLowerCase() === 'u'){ for (const id of selection) upgradeNode(nodes[id]); }
-  else if (e.key.toLowerCase() === 'r') newMatch();
+  else if (e.key.toLowerCase() === 'r'){
+    if (e.shiftKey) newMatch(currentSeed); // Shift+R = mesma seed
+    else newMatch();                        // R = nova seed
+  }
   else if (e.key.toLowerCase() === 'g'){
     const levels = ['easy', 'normal', 'hard'];
     difficulty = levels[(levels.indexOf(difficulty) + 1) % levels.length];
   }
   else if (e.key === ' '){ paused = !paused; e.preventDefault(); }
+  else if (e.key.toLowerCase() === 'o'){ debugVisible = !debugVisible; }
+  else if (e.key === 'Tab'){
+    e.preventDefault();
+    dialIndex = (dialIndex + 1) % DIALS.length;
+  }
+  else if (e.key === '-'){
+    const d = DIALS[dialIndex]; d.set(d.get() - d.step);
+  }
+  else if (e.key === '='){
+    const d = DIALS[dialIndex]; d.set(d.get() + d.step);
+  }
 });
 canvas.addEventListener('contextmenu', e => e.preventDefault());
 
@@ -365,6 +558,7 @@ canvas.addEventListener('contextmenu', e => e.preventDefault());
 let last = performance.now();
 function frame(now){
   let dt = (now - last) / 1000; last = now; dt = Math.min(dt, 0.05);
+  recordFrame(dt);
   if (!paused && !gameOver) update(dt);
   render();
   requestAnimationFrame(frame);
